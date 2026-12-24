@@ -45,6 +45,12 @@ class DrawingCanvasState extends State<DrawingCanvas> {
   HandwritingStroke? _currentStroke;
   bool _hasStartedWriting = false;
 
+  // Pointer & monotonic timestamp tracking for reliable stylus capture across browsers
+  int? _activePointerId;
+  int? _timeOriginEpochMs;
+  Duration? _timeOriginEventTs;
+  int _lastCapturedTimestampMs = 0;
+
   List<HandwritingStroke> get strokes => List.unmodifiable(_strokes);
   bool get canUndo => _strokes.isNotEmpty;
   bool get canRedo => _redoStack.isNotEmpty;
@@ -72,9 +78,48 @@ class DrawingCanvasState extends State<DrawingCanvas> {
       _strokes.clear();
       _redoStack.clear();
       _currentStroke = null;
+      _activePointerId = null;
       _hasStartedWriting = false;
+      _timeOriginEpochMs = null;
+      _timeOriginEventTs = null;
+      _lastCapturedTimestampMs = 0;
     });
     widget.onStrokesChanged?.call(_strokes);
+  }
+
+  /// Derives monotonic epoch-anchored millisecond timestamps from high-resolution
+  /// pointer event timestamps (prevents collisions on 120–240 Hz web styluses).
+  int _resolveTimestampMs(Duration eventTimeStamp) {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (_timeOriginEpochMs == null || _timeOriginEventTs == null) {
+      _timeOriginEpochMs = nowMs;
+      _timeOriginEventTs = eventTimeStamp;
+      _lastCapturedTimestampMs = nowMs;
+      return nowMs;
+    }
+
+    int candidateMs =
+        _timeOriginEpochMs! + (eventTimeStamp - _timeOriginEventTs!).inMilliseconds;
+    // Guard against browsers that reset/zero event.timeStamp on synthetic events.
+    if (candidateMs < _lastCapturedTimestampMs) {
+      candidateMs = nowMs >= _lastCapturedTimestampMs
+          ? nowMs
+          : _lastCapturedTimestampMs + 1;
+    }
+    _lastCapturedTimestampMs = candidateMs;
+    return candidateMs;
+  }
+
+  bool _isAllowedPointer(PointerDeviceKind kind) {
+    if (widget.strictStylusMode && kind == PointerDeviceKind.touch) {
+      return false;
+    }
+    return kind == PointerDeviceKind.stylus ||
+        kind == PointerDeviceKind.invertedStylus ||
+        kind == PointerDeviceKind.mouse ||
+        kind == PointerDeviceKind.trackpad ||
+        kind == PointerDeviceKind.touch ||
+        kind == PointerDeviceKind.unknown;
   }
 
   /// High-resolution offscreen capture of the complete written area on the static note.
@@ -124,20 +169,30 @@ class DrawingCanvasState extends State<DrawingCanvas> {
     return byteData?.buffer.asUint8List();
   }
 
+  bool _isDuplicatePoint(StrokePoint last, Offset pos, int timestampMs) {
+    return last.x == pos.dx && last.y == pos.dy && timestampMs <= last.timestampMs;
+  }
+
   void _handlePointerDown(PointerDownEvent event) {
     // If strictStylusMode (Palm Guard) is ON, reject touch events so palm does not leave ink
-    if (widget.strictStylusMode && event.kind == PointerDeviceKind.touch) {
+    if (!_isAllowedPointer(event.kind)) {
       return;
     }
 
-    final timestamp = DateTime.now().millisecondsSinceEpoch;
+    // Ignore secondary concurrent pointers while a stroke is actively being drawn.
+    if (_activePointerId != null && _activePointerId != event.pointer) {
+      return;
+    }
 
-    if (!_hasStartedWriting) {
+    final timestamp = _resolveTimestampMs(event.timeStamp);
+
+    if (!_hasStartedWriting && !widget.isEraser) {
       _hasStartedWriting = true;
       widget.onFirstStrokeDown?.call(timestamp);
     }
 
     if (widget.isEraser) {
+      _activePointerId = event.pointer;
       _eraseNearbyStrokes(event.localPosition);
       return;
     }
@@ -152,6 +207,7 @@ class DrawingCanvasState extends State<DrawingCanvas> {
       deviceKind: event.kind,
     );
 
+    _activePointerId = event.pointer;
     setState(() {
       _currentStroke = HandwritingStroke(
         points: [newPoint],
@@ -163,7 +219,11 @@ class DrawingCanvasState extends State<DrawingCanvas> {
   }
 
   void _handlePointerMove(PointerMoveEvent event) {
-    if (widget.strictStylusMode && event.kind == PointerDeviceKind.touch) {
+    if (!_isAllowedPointer(event.kind)) {
+      return;
+    }
+
+    if (_activePointerId != null && event.pointer != _activePointerId) {
       return;
     }
 
@@ -174,7 +234,12 @@ class DrawingCanvasState extends State<DrawingCanvas> {
 
     if (_currentStroke == null) return;
 
-    final timestamp = DateTime.now().millisecondsSinceEpoch;
+    final timestamp = _resolveTimestampMs(event.timeStamp);
+    final last = _currentStroke!.points.isNotEmpty ? _currentStroke!.points.last : null;
+    if (last != null && _isDuplicatePoint(last, event.localPosition, timestamp)) {
+      return;
+    }
+
     final newPoint = StrokePoint(
       x: event.localPosition.dx,
       y: event.localPosition.dy,
@@ -190,28 +255,71 @@ class DrawingCanvasState extends State<DrawingCanvas> {
     });
   }
 
-  void _handlePointerUp(PointerUpEvent event) {
-    if (widget.strictStylusMode && event.kind == PointerDeviceKind.touch) {
+  void _commitCurrentStroke({Offset? finalPosition, PointerEvent? event}) {
+    final stroke = _currentStroke;
+    if (stroke == null) {
+      _activePointerId = null;
       return;
     }
 
-    if (_currentStroke != null) {
-      setState(() {
-        if (_currentStroke!.points.isNotEmpty) {
-          _strokes.add(_currentStroke!);
-        }
-        _currentStroke = null;
-      });
-      widget.onStrokesChanged?.call(_strokes);
+    if (finalPosition != null && event != null && stroke.points.isNotEmpty) {
+      final last = stroke.points.last;
+      final timestamp = _resolveTimestampMs(event.timeStamp);
+      if (last.x != finalPosition.dx || last.y != finalPosition.dy) {
+        stroke.addPoint(
+          StrokePoint(
+            x: finalPosition.dx,
+            y: finalPosition.dy,
+            pressure: event.pressure > 0.0 ? event.pressure : last.pressure,
+            timestampMs: timestamp,
+            tilt: event.tilt,
+            orientation: event.orientation,
+            deviceKind: event.kind,
+          ),
+        );
+      }
     }
+
+    _activePointerId = null;
+    setState(() {
+      if (stroke.points.isNotEmpty) {
+        _strokes.add(stroke);
+      }
+      _currentStroke = null;
+    });
+    widget.onStrokesChanged?.call(_strokes);
+  }
+
+  void _handlePointerUp(PointerUpEvent event) {
+    if (!_isAllowedPointer(event.kind)) {
+      return;
+    }
+
+    if (_activePointerId != null && event.pointer != _activePointerId) {
+      return;
+    }
+
+    if (widget.isEraser) {
+      _activePointerId = null;
+      return;
+    }
+
+    _commitCurrentStroke(finalPosition: event.localPosition, event: event);
   }
 
   void _handlePointerCancel(PointerCancelEvent event) {
-    if (_currentStroke != null) {
-      setState(() {
-        _currentStroke = null;
-      });
+    if (_activePointerId != null && event.pointer != _activePointerId) {
+      return;
     }
+
+    if (widget.isEraser) {
+      _activePointerId = null;
+      return;
+    }
+
+    // Commit any captured points instead of silently discarding in-progress letters
+    // (common browser behavior on iPad Safari / Android Chrome / Edge stylus input).
+    _commitCurrentStroke();
   }
 
   void _eraseNearbyStrokes(Offset touchPosition) {

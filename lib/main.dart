@@ -304,19 +304,22 @@ class _HandwritingEvaluatorScreenState extends State<HandwritingEvaluatorScreen>
       }
 
       setState(() {
-        _evaluationStatusText = 'Recognizing digital ink with Google ML Kit...';
+        _evaluationStatusText = kIsWeb
+            ? 'Recognizing digital ink with Google Digital Ink Web...'
+            : 'Recognizing digital ink with Google ML Kit...';
       });
 
-      final recognizedText = await DigitalInkService().recognizeStrokes(
+      final recognitionResult = await DigitalInkService().recognizeStrokesDetailed(
         _currentStrokes,
         targetHint: _targetSentence,
       );
 
-      final charAccuracy = DigitalInkService.calculateCharacterAccuracy(
+      final recognizedText = recognitionResult.text;
+      final charAlignment = DigitalInkService.alignCharacters(
         _targetSentence,
         recognizedText,
       );
-      final wordAccuracy = DigitalInkService.calculateWordAccuracy(
+      final wordAlignment = DigitalInkService.alignWords(
         _targetSentence,
         recognizedText,
       );
@@ -337,14 +340,26 @@ class _HandwritingEvaluatorScreenState extends State<HandwritingEvaluatorScreen>
       final evaluationResult = EvaluationResult(
         targetSentence: _targetSentence,
         recognizedText: recognizedText,
-        characterAccuracy: charAccuracy,
-        wordAccuracy: wordAccuracy,
+        characterAccuracy: charAlignment.accuracy,
+        wordAccuracy: wordAlignment.accuracy,
+        correctCharacterCount: charAlignment.matches,
+        errorCount: charAlignment.distance,
+        charInsertions: charAlignment.insertions,
+        charDeletions: charAlignment.deletions,
+        charSubstitutions: charAlignment.substitutions,
+        wordMatches: wordAlignment.matches,
+        wordInsertions: wordAlignment.insertions,
+        wordDeletions: wordAlignment.deletions,
+        wordSubstitutions: wordAlignment.substitutions,
+        wordAlignment: wordAlignment.ops,
+        recognitionStatus: recognitionResult.status,
+        recognitionErrorMessage: recognitionResult.errorMessage,
         metrics: metrics,
         aesthetic: aestheticEvaluation,
         screenshotPath: savedImagePath,
         timestamp: DateTime.now(),
         strokes: List<HandwritingStroke>.from(_currentStrokes),
-        ocrEngine: DigitalInkService().lastUsedEngine,
+        ocrEngine: recognitionResult.engine,
         targetWpm: _targetSentenceModel?.targetWpm ?? _practiceSettings.targetWpm,
         recommendedDurationSec: _targetSentenceModel?.recommendedDurationSec,
       );
@@ -396,6 +411,14 @@ class _HandwritingEvaluatorScreenState extends State<HandwritingEvaluatorScreen>
                   Navigator.pop(ctx);
                   _clearCanvas();
                 },
+                onRetryRecognition: () {
+                  Navigator.pop(ctx);
+                  _retryRecognitionOnly();
+                },
+                onCorrectText: () {
+                  Navigator.pop(ctx);
+                  _promptManualCorrection(result);
+                },
               ),
             ),
           ),
@@ -413,9 +436,163 @@ class _HandwritingEvaluatorScreenState extends State<HandwritingEvaluatorScreen>
             Navigator.pop(ctx);
             _clearCanvas();
           },
+          onRetryRecognition: () {
+            Navigator.pop(ctx);
+            _retryRecognitionOnly();
+          },
+          onCorrectText: () {
+            Navigator.pop(ctx);
+            _promptManualCorrection(result);
+          },
         ),
       );
     }
+  }
+
+  Future<void> _retryRecognitionOnly() async {
+    final previous = _lastResult;
+    final strokes = previous?.strokes ?? _currentStrokes;
+    if (strokes.isEmpty) return;
+
+    setState(() {
+      _isEvaluating = true;
+      _evaluationStatusText = 'Retrying handwriting recognition...';
+    });
+
+    try {
+      final recognitionResult = await DigitalInkService().recognizeStrokesDetailed(
+        strokes,
+        targetHint: _targetSentence,
+      );
+      if (!mounted) return;
+
+      final charAlignment = DigitalInkService.alignCharacters(
+        _targetSentence,
+        recognitionResult.text,
+      );
+      final wordAlignment = DigitalInkService.alignWords(
+        _targetSentence,
+        recognitionResult.text,
+      );
+
+      final updated = EvaluationResult(
+        targetSentence: _targetSentence,
+        recognizedText: recognitionResult.text,
+        characterAccuracy: charAlignment.accuracy,
+        wordAccuracy: wordAlignment.accuracy,
+        correctCharacterCount: charAlignment.matches,
+        errorCount: charAlignment.distance,
+        charInsertions: charAlignment.insertions,
+        charDeletions: charAlignment.deletions,
+        charSubstitutions: charAlignment.substitutions,
+        wordMatches: wordAlignment.matches,
+        wordInsertions: wordAlignment.insertions,
+        wordDeletions: wordAlignment.deletions,
+        wordSubstitutions: wordAlignment.substitutions,
+        wordAlignment: wordAlignment.ops,
+        recognitionStatus: recognitionResult.status,
+        recognitionErrorMessage: recognitionResult.errorMessage,
+        metrics: previous!.metrics,
+        aesthetic: previous.aesthetic,
+        screenshotPath: previous.screenshotPath,
+        timestamp: DateTime.now(),
+        strokes: previous.strokes,
+        ocrEngine: recognitionResult.engine,
+        targetWpm: previous.targetWpm,
+        recommendedDurationSec: previous.recommendedDurationSec,
+      );
+
+      setState(() {
+        _isEvaluating = false;
+        _lastResult = updated;
+        _showResultAboveCanvas = true;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isEvaluating = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Retry failed: $e'),
+          backgroundColor: AppTheme.error,
+        ),
+      );
+    }
+  }
+
+  Future<void> _promptManualCorrection(EvaluationResult previous) async {
+    final controller = TextEditingController(text: previous.recognizedText);
+    final corrected = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AppTheme.cardDark,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        title: const Text(
+          'Correct Recognized Text',
+          style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+        ),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLines: 3,
+          style: const TextStyle(color: Colors.white, fontSize: 14),
+          decoration: InputDecoration(
+            hintText: 'Enter what you actually wrote...',
+            hintStyle: const TextStyle(color: Colors.white38),
+            filled: true,
+            fillColor: AppTheme.bgDark,
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primary),
+            child: const Text('Apply', style: TextStyle(color: Colors.white)),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+
+    if (corrected == null || !mounted) return;
+    final charAlignment = DigitalInkService.alignCharacters(_targetSentence, corrected);
+    final wordAlignment = DigitalInkService.alignWords(_targetSentence, corrected);
+
+    setState(() {
+      _lastResult = EvaluationResult(
+        targetSentence: _targetSentence,
+        recognizedText: corrected,
+        characterAccuracy: charAlignment.accuracy,
+        wordAccuracy: wordAlignment.accuracy,
+        correctCharacterCount: charAlignment.matches,
+        errorCount: charAlignment.distance,
+        charInsertions: charAlignment.insertions,
+        charDeletions: charAlignment.deletions,
+        charSubstitutions: charAlignment.substitutions,
+        wordMatches: wordAlignment.matches,
+        wordInsertions: wordAlignment.insertions,
+        wordDeletions: wordAlignment.deletions,
+        wordSubstitutions: wordAlignment.substitutions,
+        wordAlignment: wordAlignment.ops,
+        recognitionStatus: corrected.isNotEmpty
+            ? RecognitionStatus.success
+            : RecognitionStatus.noTextRecognized,
+        isUserCorrected: true,
+        metrics: previous.metrics,
+        aesthetic: previous.aesthetic,
+        screenshotPath: previous.screenshotPath,
+        timestamp: DateTime.now(),
+        strokes: previous.strokes,
+        ocrEngine: '${previous.ocrEngine} (Corrected)',
+        targetWpm: previous.targetWpm,
+        recommendedDurationSec: previous.recommendedDurationSec,
+      );
+      _showResultAboveCanvas = true;
+    });
   }
 
   void _showSettingsDialog() {
@@ -1072,24 +1249,92 @@ class _HandwritingEvaluatorScreenState extends State<HandwritingEvaluatorScreen>
           const SizedBox(height: 6),
 
           // Action row
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
+          if (result.recognitionErrorMessage != null) ...[
+            const SizedBox(height: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+              decoration: BoxDecoration(
+                color: const Color(0xFF451A03),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: const Color(0xFFF59E0B).withValues(alpha: 0.6)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.warning_amber_rounded, color: Color(0xFFFBBF24), size: 14),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      result.recognitionErrorMessage!,
+                      style: const TextStyle(color: Color(0xFFFDE68A), fontSize: 10.5),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 6),
+
+          // Action row (word diff summary + retry / edit / next sentence)
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 4,
             children: [
-              TextButton.icon(
-                onPressed: () {
-                  setState(() => _showResultAboveCanvas = false);
-                  _clearCanvas();
-                  final pangrams = PromptGeneratorService.pangrams;
-                  if (pangrams.isNotEmpty) {
-                    final next = pangrams[DateTime.now().millisecondsSinceEpoch % pangrams.length];
-                    setState(() => _targetSentence = next);
-                  }
-                },
-                icon: const Icon(Icons.navigate_next_rounded, color: Color(0xFFFF6B00), size: 16),
-                label: const Text(
-                  'Next Sentence',
-                  style: TextStyle(color: Color(0xFFFF6B00), fontWeight: FontWeight.bold, fontSize: 12),
-                ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    'Words: ${result.wordMatches} ok'
+                    '${result.wordSubstitutions > 0 ? " • ${result.wordSubstitutions} sub" : ""}'
+                    '${result.wordDeletions > 0 ? " • ${result.wordDeletions} miss" : ""}'
+                    '${result.wordInsertions > 0 ? " • ${result.wordInsertions} extra" : ""}',
+                    style: const TextStyle(color: Colors.white60, fontSize: 11, fontWeight: FontWeight.w600),
+                  ),
+                ],
+              ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextButton.icon(
+                    onPressed: _isEvaluating ? null : _retryRecognitionOnly,
+                    icon: const Icon(Icons.refresh_rounded, color: Colors.white70, size: 15),
+                    label: const Text(
+                      'Retry',
+                      style: TextStyle(color: Colors.white70, fontWeight: FontWeight.w600, fontSize: 11.5),
+                    ),
+                  ),
+                  TextButton.icon(
+                    onPressed: () => _promptManualCorrection(result),
+                    icon: const Icon(Icons.edit_note_rounded, color: Colors.white70, size: 16),
+                    label: const Text(
+                      'Edit',
+                      style: TextStyle(color: Colors.white70, fontWeight: FontWeight.w600, fontSize: 11.5),
+                    ),
+                  ),
+                  TextButton.icon(
+                    onPressed: () {
+                      setState(() => _showResultAboveCanvas = false);
+                      _clearCanvas();
+                      final pangrams = PromptGeneratorService.pangrams;
+                      if (pangrams.isNotEmpty) {
+                        final next = pangrams[DateTime.now().millisecondsSinceEpoch % pangrams.length];
+                        setState(() {
+                          _targetSentence = next;
+                          _targetSentenceModel = TargetSentenceModel.fromText(
+                            text: next,
+                            settings: _practiceSettings,
+                          );
+                        });
+                      }
+                    },
+                    icon: const Icon(Icons.navigate_next_rounded, color: Color(0xFFFF6B00), size: 16),
+                    label: const Text(
+                      'Next Sentence',
+                      style: TextStyle(color: Color(0xFFFF6B00), fontWeight: FontWeight.bold, fontSize: 12),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../models/evaluation_result.dart';
+import '../services/digital_ink_service.dart';
 import 'aesthetic_breakdown_viewer.dart';
 import 'algorithm_inspection_modal.dart';
 
@@ -13,12 +14,16 @@ class ResultsDashboard extends StatelessWidget {
   final EvaluationResult result;
   final VoidCallback onDismiss;
   final VoidCallback onRetry;
+  final VoidCallback? onRetryRecognition;
+  final VoidCallback? onCorrectText;
 
   const ResultsDashboard({
     super.key,
     required this.result,
     required this.onDismiss,
     required this.onRetry,
+    this.onRetryRecognition,
+    this.onCorrectText,
   });
 
   // ─── Orange & White Theme Tokens ──────────────────────────────────────────
@@ -524,7 +529,8 @@ Written: "${result.recognizedText}"
                 child: Text(
                   result.recognizedText.isNotEmpty
                       ? result.recognizedText
-                      : '(Strokes registered • local computer vision evaluation applied)',
+                      : (result.recognitionErrorMessage ??
+                          '(No text recognized from the submitted strokes)'),
                   style: TextStyle(
                     color: result.recognizedText.isNotEmpty ? orangePrimary : textMuted,
                     fontSize: 14,
@@ -534,7 +540,110 @@ Written: "${result.recognizedText}"
               ),
             ],
           ),
+
+          if (result.recognitionErrorMessage != null && result.recognizedText.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFEF3C7),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: const Color(0xFFFBBF24)),
+              ),
+              child: Text(
+                result.recognitionErrorMessage!,
+                style: const TextStyle(color: Color(0xFF92400E), fontSize: 11, fontWeight: FontWeight.w600),
+              ),
+            ),
+          ],
+
+          const SizedBox(height: 10),
+
+          // Wagner–Fischer / Levenshtein alignment counts
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              _diffPill('Matched: ${result.wordMatches}', const Color(0xFFDCFCE7), const Color(0xFF16A34A)),
+              _diffPill('Substituted: ${result.wordSubstitutions}', const Color(0xFFFEF3C7), const Color(0xFFD97706)),
+              _diffPill('Missing: ${result.wordDeletions}', const Color(0xFFFEE2E2), const Color(0xFFDC2626)),
+              _diffPill('Extra: ${result.wordInsertions}', const Color(0xFFDBEAFE), const Color(0xFF2563EB)),
+              _diffPill(
+                'Char edits: ${result.charInsertions}i/${result.charDeletions}d/${result.charSubstitutions}s',
+                const Color(0xFFF1F5F9),
+                textMuted,
+              ),
+            ],
+          ),
+
+          if (result.wordAlignment.isNotEmpty &&
+              (result.wordSubstitutions > 0 || result.wordDeletions > 0 || result.wordInsertions > 0)) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 4,
+              runSpacing: 4,
+              children: result.wordAlignment.map((op) {
+                switch (op.type) {
+                  case WordAlignmentOpType.match:
+                    return _diffPill(op.recognizedWord ?? '', const Color(0xFFDCFCE7), const Color(0xFF15803D));
+                  case WordAlignmentOpType.substitution:
+                    return _diffPill(
+                      '${op.targetWord} → ${op.recognizedWord}',
+                      const Color(0xFFFEF3C7),
+                      const Color(0xFFB45309),
+                    );
+                  case WordAlignmentOpType.deletion:
+                    return _diffPill(
+                      '−${op.targetWord}',
+                      const Color(0xFFFEE2E2),
+                      const Color(0xFFB91C1C),
+                    );
+                  case WordAlignmentOpType.insertion:
+                    return _diffPill(
+                      '+${op.recognizedWord}',
+                      const Color(0xFFDBEAFE),
+                      const Color(0xFF1D4ED8),
+                    );
+                }
+              }).toList(),
+            ),
+          ],
+
+          if (onRetryRecognition != null || onCorrectText != null) ...[
+            const SizedBox(height: 8),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                if (onRetryRecognition != null)
+                  TextButton.icon(
+                    onPressed: onRetryRecognition,
+                    icon: const Icon(Icons.refresh_rounded, size: 15, color: orangeDark),
+                    label: const Text('Retry Recognition', style: TextStyle(color: orangeDark, fontSize: 11.5, fontWeight: FontWeight.w600)),
+                  ),
+                if (onCorrectText != null)
+                  TextButton.icon(
+                    onPressed: onCorrectText,
+                    icon: const Icon(Icons.edit_note_rounded, size: 16, color: textMuted),
+                    label: const Text('Correct Text', style: TextStyle(color: textMuted, fontSize: 11.5, fontWeight: FontWeight.w600)),
+                  ),
+              ],
+            ),
+          ],
         ],
+      ),
+    );
+  }
+
+  Widget _diffPill(String text, Color bg, Color fg) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(color: fg, fontSize: 10.5, fontWeight: FontWeight.w700),
       ),
     );
   }

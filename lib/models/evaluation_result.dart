@@ -2,11 +2,12 @@ import 'aesthetic_breakdown_model.dart';
 import 'aesthetic_evaluation.dart';
 import 'handwriting_metrics.dart';
 import 'handwriting_stroke.dart';
+import '../services/digital_ink_service.dart';
 
 /// Complete evaluation result returned after submitting a handwritten sample.
 /// Encapsulates:
 /// 1. Raw / Gross handwriting speed (independent of text content)
-/// 2. Text recognition accuracy (against target sentence)
+/// 2. Text recognition accuracy & alignment (against target sentence)
 /// 3. Actual / Net writing speed (speed scaled by accuracy)
 /// 4. Holistic aesthetic and neatness evaluation
 class EvaluationResult {
@@ -35,6 +36,21 @@ class EvaluationResult {
   final int correctCharacterCount;
   final int errorCount;
 
+  // Exact Wagner–Fischer / Levenshtein alignment breakdown
+  final int charInsertions;
+  final int charDeletions;
+  final int charSubstitutions;
+  final int wordMatches;
+  final int wordInsertions;
+  final int wordDeletions;
+  final int wordSubstitutions;
+  final List<WordAlignmentOp> wordAlignment;
+
+  // Recognition outcome status (for honest failure/retry UX)
+  final RecognitionStatus recognitionStatus;
+  final String? recognitionErrorMessage;
+  final bool isUserCorrected;
+
   // Adaptive Target Benchmarks (for pacing & speed comparison)
   final int? targetWpm;
   final double? recommendedDurationSec;
@@ -58,6 +74,17 @@ class EvaluationResult {
     double? speedPenaltyWpm,
     int? correctCharacterCount,
     int? errorCount,
+    int? charInsertions,
+    int? charDeletions,
+    int? charSubstitutions,
+    int? wordMatches,
+    int? wordInsertions,
+    int? wordDeletions,
+    int? wordSubstitutions,
+    List<WordAlignmentOp>? wordAlignment,
+    RecognitionStatus? recognitionStatus,
+    this.recognitionErrorMessage,
+    this.isUserCorrected = false,
     this.targetWpm,
     this.recommendedDurationSec,
   })  : ocrEngine = ocrEngine ?? 'Google Digital Ink',
@@ -67,8 +94,28 @@ class EvaluationResult {
         netWpm = netWpm ?? ((_computeGrossCpm(recognizedText, targetSentence, metrics) / 5.0) * (characterAccuracy / 100.0).clamp(0.0, 1.0)),
         effectiveVelocityPxPerSec = effectiveVelocityPxPerSec ?? (metrics.activeVelocityPxPerSec * (characterAccuracy / 100.0).clamp(0.0, 1.0)),
         speedPenaltyWpm = speedPenaltyWpm ?? (((_computeGrossCpm(recognizedText, targetSentence, metrics) / 5.0) * (1.0 - (characterAccuracy / 100.0).clamp(0.0, 1.0))).clamp(0.0, 999.0)),
-        correctCharacterCount = correctCharacterCount ?? _computeCorrectChars(recognizedText, targetSentence, characterAccuracy),
-        errorCount = errorCount ?? _computeErrorChars(recognizedText, targetSentence, characterAccuracy);
+        correctCharacterCount = correctCharacterCount ?? _computeCharAlignment(targetSentence, recognizedText).matches,
+        errorCount = errorCount ?? _computeCharAlignment(targetSentence, recognizedText).distance,
+        charInsertions = charInsertions ?? _computeCharAlignment(targetSentence, recognizedText).insertions,
+        charDeletions = charDeletions ?? _computeCharAlignment(targetSentence, recognizedText).deletions,
+        charSubstitutions = charSubstitutions ?? _computeCharAlignment(targetSentence, recognizedText).substitutions,
+        wordMatches = wordMatches ?? _computeWordAlignment(targetSentence, recognizedText).matches,
+        wordInsertions = wordInsertions ?? _computeWordAlignment(targetSentence, recognizedText).insertions,
+        wordDeletions = wordDeletions ?? _computeWordAlignment(targetSentence, recognizedText).deletions,
+        wordSubstitutions = wordSubstitutions ?? _computeWordAlignment(targetSentence, recognizedText).substitutions,
+        wordAlignment = wordAlignment ?? _computeWordAlignment(targetSentence, recognizedText).ops,
+        recognitionStatus = recognitionStatus ??
+            (recognizedText.trim().isNotEmpty
+                ? RecognitionStatus.success
+                : RecognitionStatus.noTextRecognized);
+
+  static CharacterAlignmentResult _computeCharAlignment(String target, String recognized) {
+    return DigitalInkService.alignCharacters(target, recognized);
+  }
+
+  static WordAlignmentResult _computeWordAlignment(String target, String recognized) {
+    return DigitalInkService.alignWords(target, recognized);
+  }
 
   static double _computeGrossCpm(String recognized, String target, HandwritingMetrics metrics) {
     final text = recognized.trim();
@@ -81,17 +128,6 @@ class EvaluationResult {
     // Active writing duration in minutes (at least 0.5s to avoid division by zero)
     final double activeMin = (metrics.activeDrawingTimeMs / 60000.0).clamp(0.0083, 999.0);
     return (chars / activeMin).clamp(0.0, 500.0);
-  }
-
-  static int _computeCorrectChars(String recognized, String target, double accuracy) {
-    final int total = recognized.trim().isNotEmpty ? recognized.trim().length : target.length;
-    return ((accuracy / 100.0).clamp(0.0, 1.0) * total).round();
-  }
-
-  static int _computeErrorChars(String recognized, String target, double accuracy) {
-    final int total = recognized.trim().isNotEmpty ? recognized.trim().length : target.length;
-    final int correct = _computeCorrectChars(recognized, target, accuracy);
-    return (total - correct).clamp(0, total);
   }
 
   Map<String, dynamic> toJson() => {
@@ -108,6 +144,17 @@ class EvaluationResult {
         'speedPenaltyWpm': speedPenaltyWpm,
         'correctCharacterCount': correctCharacterCount,
         'errorCount': errorCount,
+        'charInsertions': charInsertions,
+        'charDeletions': charDeletions,
+        'charSubstitutions': charSubstitutions,
+        'wordMatches': wordMatches,
+        'wordInsertions': wordInsertions,
+        'wordDeletions': wordDeletions,
+        'wordSubstitutions': wordSubstitutions,
+        'wordAlignment': wordAlignment.map((op) => op.toJson()).toList(),
+        'recognitionStatus': recognitionStatus.name,
+        'recognitionErrorMessage': recognitionErrorMessage,
+        'isUserCorrected': isUserCorrected,
         'metrics': metrics.toJson(),
         'aesthetic': aesthetic.toJson(),
         'screenshotPath': screenshotPath,
